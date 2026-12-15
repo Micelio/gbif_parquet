@@ -26,6 +26,7 @@ import dev.hardwood.metadata.PhysicalType;
 import dev.hardwood.reader.ParquetFileReader;
 import dev.hardwood.reader.RowReader;
 import dev.hardwood.schema.ColumnProjection;
+import dev.hardwood.s3.S3Source;
 import dev.hardwood.schema.ColumnSchema;
 import dev.hardwood.schema.FileSchema;
 import picocli.CommandLine;
@@ -107,30 +108,33 @@ public class OccurencesToRdf implements Callable<Integer> {
 		if (useS3) {
 			AwsOpenDataLocations closestS3Location = AwsOpenDataLocations.findClosestS3Location();
 			log.log(Level.INFO, "Closest S3 location: " + closestS3Location.getLocation());
-			log.log(Level.ERROR, "Would like to use streaming from S3 bucket: but that is not implemented yet");
-			log.log(Level.ERROR, "Check https://github.com/hardwood-hq/hardwood/issues/519");
 			List<String> files = closestS3Location.list(year, month);
 			log.log(Level.INFO, "Would parse " + files.size() + " files");
-			try (Stream<Path> list = closestS3Location.download(files, year, month)) {
-				return convertFiles(list);
-			} catch (IOException e) {
-				return 1;
+			String bucket = closestS3Location.getBucket();
+			try (S3Source s3 = S3Source.builder().anonymous().region(closestS3Location.getLocation()).build()) {
+				Stream<InputFile> inputs = files.stream().<InputFile>map(key -> s3.inputFile(bucket, key));
+				return convertFiles(inputs, this::convertFile);
 			}
 		} else {
 			try (Stream<Path> list = Files.list(Path.of("./" + year + "/" + month))) {
-				return convertFiles(list);
+				return convertFiles(list, this::convertFile);
 			} catch (IOException e) {
 				return 1;
 			}
 		}
 	}
 
-	private int convertFiles(Stream<Path> list) {
+	@FunctionalInterface
+	private interface FileConverter<T> {
+		int convert(T file, Instant start, OutputStream fos);
+	}
+
+	private <T> int convertFiles(Stream<T> list, FileConverter<T> converter) {
 		try (OutputStream fos = new FileOutputStream(output)) {
 			printPrefixes(fos);
 
 			Instant start = Instant.now();
-			OfInt iter = list.mapToInt((f) -> convertFile(f, start, fos)).iterator();
+			OfInt iter = list.mapToInt((f) -> converter.convert(f, start, fos)).iterator();
 			while (iter.hasNext()) {
 				int result = iter.nextInt();
 				if (result != 0) {
@@ -143,8 +147,7 @@ public class OccurencesToRdf implements Callable<Integer> {
 		}
 	}
 
-	 int convertFile(Path path1, Instant start, OutputStream fos) {
-		Map<KnownColumns, Integer> knownColumnsMap = new EnumMap<>(KnownColumns.class);
+	int convertFile(Path path1, Instant start, OutputStream fos) {
 		try {
 			while (Files.isSymbolicLink(path1)) {
 				path1 = Files.readSymbolicLink(path1);
@@ -153,8 +156,13 @@ public class OccurencesToRdf implements Callable<Integer> {
 			log.log(Level.ERROR, "Error resolving symbolic link: " + path1, e);
 			return 4;
 		}
+		return convertFile(InputFile.of(path1), start, fos);
+	}
 
-		try (InputFile inf = InputFile.of(path1); ParquetFileReader reader = ParquetFileReader.open(inf)) {
+	int convertFile(InputFile inf, Instant start, OutputStream fos) {
+		Map<KnownColumns, Integer> knownColumnsMap = new EnumMap<>(KnownColumns.class);
+		String name = inf.name();
+		try (InputFile input = inf; ParquetFileReader reader = ParquetFileReader.open(input)) {
 			Instant startFile = Instant.now();
 			FileSchema schema = reader.getFileSchema();
 			mapKnownColumnsToIds(knownColumnsMap, schema);
@@ -175,22 +183,22 @@ public class OccurencesToRdf implements Callable<Integer> {
 				var toTtl = new RowToTurtle(knownColumnsMap);
 				toTtl.convertRows(rows, fos, taxonIsInt, gbifid, dateIsInUtC, colTaxa);
 			}
-			logTime(path1, start, startFile);
+			logTime(name, start, startFile);
 		} catch (IOException e) {
-			log.log(Level.ERROR, "Error reading file: " + path1, e);
+			log.log(Level.ERROR, "Error reading file: " + name, e);
 			return 2;
 		} catch (NoSuchAlgorithmException e) {
-			log.log(Level.ERROR, "NoSuchAlgorithmException: " + path1, e);
+			log.log(Level.ERROR, "NoSuchAlgorithmException: " + name, e);
 			return 3;
 		}
 		return 0;
 	}
 
-	private void logTime(Path path1, Instant start, Instant startFile) {
+	private void logTime(String name, Instant start, Instant startFile) {
 		Instant end = Instant.now();
 		Duration forFile = Duration.between(startFile, end);
 		Duration forAll = Duration.between(start, end);
-		System.err.println("Converted " + path1 + " in " + forFile + " total " + forAll);
+		System.err.println("Converted " + name + " in " + forFile + " total " + forAll);
 	}
 
 	private void printPrefixes(OutputStream os) throws IOException {
