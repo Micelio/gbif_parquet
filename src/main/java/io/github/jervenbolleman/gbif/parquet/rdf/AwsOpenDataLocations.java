@@ -5,28 +5,19 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.lang.System.Logger.Level;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.net.http.HttpResponse.BodyHandler;
 import java.net.http.HttpResponse.BodyHandlers;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Stream;
 
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -52,8 +43,12 @@ public enum AwsOpenDataLocations {
 		return location;
 	}
 
+	public String getBucket() {
+		return "gbif-open-data-" + location;
+	}
+
 	public String asHttpPrefix() {
-		return "https://gbif-open-data-" + location + ".s3.amazonaws.com/";
+		return "https://" + getBucket() + ".s3.amazonaws.com/";
 	}
 
 	static AwsOpenDataLocations findClosestS3Location() throws URISyntaxException, IOException, InterruptedException {
@@ -118,57 +113,6 @@ public enum AwsOpenDataLocations {
 			return parseDocument(send.body(), files);
 		} else {
 			log.log(Level.INFO, "location " + asHttpPrefix() + " returned status code " + send.statusCode());
-			return null;
-		}
-	}
-
-	Stream<Path> download(List<String> files, String year, String month) throws IOException, InterruptedException {
-		Path ym = Paths.get("./" + year + '/' + month);
-		Files.createDirectories(ym);
-		HttpClient client = HttpClient.newHttpClient();
-
-		return files.stream().parallel().map(file -> {
-			try {
-				return downloadFile(ym, client, file);
-			} catch (IOException | InterruptedException e) {
-				throw new RuntimeException(e);
-			}
-		}).onClose(() -> client.close()).sequential();
-	}
-
-	private Path downloadFile(Path ym, HttpClient client, String file) throws IOException, InterruptedException {
-		Path fp = ym.resolve(Paths.get(file).getFileName());
-		log.log(Level.INFO, "Downloading: " + file + " into " + fp);
-		long at = 0;
-		Path tempFile = Files.createTempFile(ym, "temp", "parquet");
-		if (Files.exists(fp)) {
-			at = Files.size(fp);
-		}
-		HttpRequest.Builder rb = HttpRequest.newBuilder().uri(URI.create(asHttpPrefix() + file));
-		BodyHandler<Path> handler = BodyHandlers.ofFile(tempFile, StandardOpenOption.APPEND,
-				StandardOpenOption.CREATE);
-		if (at > 0) {
-			rb.header("Range", "bytes=" + at + "-");
-		}
-		HttpResponse<Path> response = client.send(rb.build(), handler);
-
-		if (response.statusCode() == 200) {
-			Files.move(tempFile, fp, StandardCopyOption.REPLACE_EXISTING);
-			return fp;
-		} else if (response.statusCode() == 416) {
-			log.log(Level.INFO, "File already fully downloaded: " + file);
-			Files.delete(tempFile);
-			return fp;
-		} else if (response.statusCode() == 206) {
-			log.log(Level.INFO, "File already partly downloaded: " + file);
-			try (OutputStream newOutputStream = Files.newOutputStream(fp, StandardOpenOption.APPEND);
-					InputStream inputStream = Files.newInputStream(tempFile)) {
-				inputStream.transferTo(newOutputStream);
-			}
-			Files.delete(tempFile);
-			return fp;
-		} else {
-			log.log(Level.ERROR, "Failed to download: " + file + " with status code: " + response.statusCode());
 			return null;
 		}
 	}
